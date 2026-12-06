@@ -13,7 +13,8 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 APP_NAME="AutoFanCam"
 DESTINATION="${FANCAM_INSTALL_DIR:-/Applications}/$APP_NAME.app"
 STAGE="$(mktemp -d)/$APP_NAME.app"
-VERSION="$(date +%Y.%m.%d)"
+# 버전은 저장소의 VERSION 파일에서 읽는다(CalVer YYYY.M.PATCH, README 참고).
+VERSION="$(tr -d " \n" < "$(dirname "$0")/../VERSION")"
 BUILD="$(date +%Y%m%d%H%M)"
 
 swift build -c release --product FanCamApp

@@ -673,4 +673,4 @@ flowchart LR
 
 ### 설치 (U-30)
 
-`Tools/install-app.sh --run`은 릴리스로 빌드해 `AutoFanCam.app`을 만들고(검출 모델 포함, 임시 서명) `/Applications`에 복사한 뒤 실행한다. 실행 중인 AutoFanCam은 먼저 끝낸다.
+버전은 CalVer `YYYY.M.PATCH`이고 `VERSION` 파일에 적는다(README의 "버전"). `Tools/install-app.sh --run`은 릴리스로 빌드해 `AutoFanCam.app`을 만들고(검출 모델 포함, 임시 서명) `/Applications`에 복사한 뒤 실행한다. 실행 중인 AutoFanCam은 먼저 끝낸다.
