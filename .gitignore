@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+TestVideos/
+out/
+.DS_Store
+*.xcuserstate
+Models/
