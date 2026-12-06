@@ -65,7 +65,7 @@ public struct AssetWriterExporter: VideoExporter {
 
     /// 임시 파일과, 라이터가 그 옆에 만든 작업 파일(임시 파일 이름으로 시작한다)을 지운다.
     /// 읽기와 쓰기가 이만큼(초) 멈춰 있으면 내보내기를 그만둔다.
-    private static let stallLimit = 45.0
+    private static var stallLimit: Double { ExportTestHooks.stallLimit.withLock { $0 } }
 
     private static func removeLeftovers(of temporary: URL) {
         let fileManager = FileManager.default
@@ -192,41 +192,78 @@ public struct AssetWriterExporter: VideoExporter {
             limiter: configuration.maximumFrameRate.map { FrameRateLimiter(maximumFrameRate: $0) }, progress: progress)
 
         ExportTrace.set("writer", "pumping")
-        do {
-            ExportTrace.beat()
-            try await withThrowingTaskGroup(of: Bool.self) { group in
-                group.addTask { try await videoPump.run(); return true }
-                for pump in audioPumps {
-                    group.addTask { try await pump.run(); return true }
+        ExportTrace.beat()
+        // 펌프는 구조화하지 않은 작업으로 돌리고, 끝났다는 소식만 모은다.
+        // AVFoundation의 기다림(다음 샘플, 쓰기 차례)은 리더와 라이터를 끊어도 깨어나지 않을 수 있다.
+        // 펌프가 끝나기를 그대로 기다리면 그때 내보내기 전체가 영영 끝나지 않으므로, 멈춘 펌프는 두고 떠난다.
+        enum PumpEvent: Sendable {
+            case finished
+            case failed(any Error)
+            case stalled
+        }
+        let (events, eventSink) = AsyncStream<PumpEvent>.makeStream()
+        func start(_ body: @escaping @Sendable () async throws -> Void) -> Task<Void, Never> {
+            Task {
+                do {
+                    try await body()
+                    eventSink.yield(.finished)
+                } catch {
+                    eventSink.yield(.failed(error))
                 }
-                // 감시. 읽기와 쓰기가 한동안 한 번도 나아가지 않으면 리더와 라이터를 끊어 기다리던 펌프를 깨우고 오류로 끝낸다.
-                // 드물게(앱에서 재생기와 함께 쓸 때 한 번 봤다) AVFoundation이 다음 샘플을 영영 내주지 않아 내보내기가 끝나지 않았다.
-                let stalled = StallBreaker(readers: [reader, audioReader], writer: writer)
-                group.addTask {
-                    while !Task.isCancelled {
-                        try await Task.sleep(for: .seconds(2))
-                        if ExportTrace.secondsSinceBeat > Self.stallLimit {
-                            stalled.cancel()
-                            throw FanCamMediaError.writerFailed(
-                                "내보내기가 \(Int(Self.stallLimit))초 동안 나아가지 않아 그만뒀습니다(\(ExportTrace.summary)). 다시 내보내 보세요")
-                        }
-                    }
-                    return false
-                }
-                var remaining = 1 + audioPumps.count
-                while remaining > 0, let finished = try await group.next() {
-                    if finished { remaining -= 1 }
-                }
-                group.cancelAll()
             }
-        } catch {
+        }
+        var pumps = [start { try await videoPump.run() }]
+        for pump in audioPumps { pumps.append(start { try await pump.run() }) }
+        let pumpTasks = pumps
+        // 감시. 읽기와 쓰기가 한동안 한 번도 나아가지 않으면 알린다.
+        let watchdog = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                if ExportTrace.secondsSinceBeat > Self.stallLimit {
+                    eventSink.yield(.stalled)
+                    return
+                }
+            }
+        }
+        // 소식은 취소되지 않는 작업에서 모은다. 취소되면 펌프에 그만두라고만 하고, 펌프가 끝나는 것을 여기서 본다.
+        let collector = Task { () -> (any Error)? in
+            var failure: (any Error)?
+            var remaining = pumpTasks.count
+            for await event in events {
+                switch event {
+                case .finished:
+                    remaining -= 1
+                case .failed(let error):
+                    remaining -= 1
+                    if failure == nil {
+                        failure = error
+                        pumpTasks.forEach { $0.cancel() }
+                    }
+                case .stalled:
+                    pumpTasks.forEach { $0.cancel() }
+                    // 취소하거나 실패한 뒤에 멈춘 것이면 처음 이유를 그대로 알린다.
+                    return failure ?? FanCamMediaError.writerFailed(
+                        "내보내기가 \(Int(Self.stallLimit))초 동안 나아가지 않아 그만뒀습니다(\(ExportTrace.summary)). 다시 내보내 보세요")
+                }
+                if remaining == 0 { break }
+            }
+            return failure
+        }
+        let failure = await withTaskCancellationHandler {
+            await collector.value
+        } onCancel: {
+            pumpTasks.forEach { $0.cancel() }
+        }
+        watchdog.cancel()
+        if let failure {
             // 취소하거나 실패하면 라이터가 쓰던 파일을 닫고 버리게 한다. 그래야 임시 파일을 지울 수 있다.
-            // 펌프가 모두 끝난 뒤에만 부른다. 읽는 도중에 다른 스레드에서 리더를 끊으면 죽는다.
+            // 펌프가 모두 끝났거나 한동안 멈춰 있는 것을 확인한 뒤에만 부른다. 읽는 도중에 다른 스레드에서 리더를 끊으면 죽는다.
             reader.cancelReading()
             audioReader.cancelReading()
             writer.cancelWriting()
-            throw error
+            throw failure
         }
+        try Task.checkCancellation()
 
         for candidate in [reader, audioReader] where candidate.status == .failed {
             throw FanCamMediaError.readerFailed(candidate.error?.localizedDescription ?? "알 수 없는 오류")
@@ -240,17 +277,12 @@ public struct AssetWriterExporter: VideoExporter {
     }
 }
 
-/// 멈춘 내보내기를 끊는 데 쓰는 리더와 라이터 묶음.
-///
-/// 읽기와 쓰기가 한동안 나아가지 않은 것을 확인한 뒤에만 부른다. 그때는 어느 펌프도 리더를 읽고 있지 않다.
-private struct StallBreaker: @unchecked Sendable {
-    let readers: [AVAssetReader]
-    let writer: AVAssetWriter
-
-    func cancel() {
-        readers.forEach { $0.cancelReading() }
-        writer.cancelWriting()
-    }
+/// 테스트가 멈춤을 일부러 만들 때 쓰는 값. 앱과 CLI는 건드리지 않는다.
+enum ExportTestHooks {
+    /// 읽기와 쓰기가 이만큼(초) 멈춰 있으면 내보내기를 그만둔다.
+    static let stallLimit = Mutex<Double>(45)
+    /// 오디오 펌프가 샘플을 이만큼 옮긴 뒤 더 읽지 않고 기다린다. 영상 쪽은 라이터가 오디오를 기다리느라 실제로 멈춘다.
+    static let stallAudioAfter = Mutex<Int?>(nil)
 }
 
 /// 내보내기가 지금 어느 단계에 있는지. 멈춘 것처럼 보일 때 어디서 기다리는지 알아내는 데 쓴다.
@@ -360,6 +392,13 @@ private actor AudioPump {
         ExportTrace.set("audio", "reading")
         while let sample = try await provider.next() {
             try Task.checkCancellation()
+            if let limit = ExportTestHooks.stallAudioAfter.withLock({ $0 }), count >= limit {
+                // 취소에도 깨어나지 않는 기다림을 흉내 낸다. 감시가 라이터를 끊어야만 내보내기가 끝난다.
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 20) { continuation.resume() }
+                }
+                throw CancellationError()
+            }
             ExportTrace.set("audio", "appending \(count) at \(sample.presentationTimeStamp.seconds)")
             try await receiver.append(sample)
             count += 1

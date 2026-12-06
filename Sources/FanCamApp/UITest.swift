@@ -85,6 +85,41 @@ struct VideoSurface: View {
             return
         }
 
+        // 내보내기만 여러 번 되풀이한다. 드물게 멈추는 일을 찾을 때 쓴다. 재생 중일 때와 앱이 뒤에 있을 때를 섞는다.
+        if ProcessInfo.processInfo.environment["FANCAM_UI_TEST_ONLY"] == "exportloop",
+           let documentPath = ProcessInfo.processInfo.environment["FANCAM_UI_TEST_DOC"] {
+            await model.open(URL(fileURLWithPath: documentPath))
+            await pause(1.5)
+            let rounds = Int(ProcessInfo.processInfo.environment["FANCAM_UI_TEST_ROUNDS"] ?? "") ?? 20
+            model.exportsTrackedOnly = true
+            model.exportResolution = .p720
+            model.exportMaximumFrameRate = 15
+            var failures = 0
+            for round in 1...rounds {
+                let playing = round % 2 == 0, front = round % 4 < 2
+                // 사용자가 쓰는 앱을 가리지 않게, 앞으로 가져오는 것은 환경 변수로 켰을 때만 한다.
+                if ProcessInfo.processInfo.environment["FANCAM_UI_TEST_FRONT"] != nil {
+                    if front { NSApplication.shared.activate(ignoringOtherApps: true) } else { NSApplication.shared.deactivate() }
+                }
+                model.seek(to: model.trackedSpans.first?.lowerBound ?? 0)
+                await pause(0.4)
+                if playing != model.isPlaying { model.togglePlay() }
+                let started = Date()
+                model.export(to: folder.appendingPathComponent("loop.mp4"))
+                await pause(0.3)
+                while model.exportProgress != nil { await pause(0.2) }
+                let ok = model.status.hasPrefix("내보냈습니다")
+                if !ok { failures += 1 }
+                note(String(format: "[되풀이 %d] 재생 중 %@, 앱이 앞 %@: %.1f초, %@", round, playing ? "예" : "아니오", NSApplication.shared.isActive ? "예" : "아니오", Date().timeIntervalSince(started), ok ? "내보냄" : model.status))
+                if model.isPlaying { model.togglePlay() }
+                try? log.joined(separator: "\n").write(to: folder.appendingPathComponent("log.txt"), atomically: true, encoding: .utf8)
+            }
+            note("[되풀이] \(rounds)번 가운데 실패 \(failures)번")
+            try? log.joined(separator: "\n").write(to: folder.appendingPathComponent("log.txt"), atomically: true, encoding: .utf8)
+            NSApplication.shared.terminate(nil)
+            return
+        }
+
         await model.open(video)
         await pause(1.0)
         model.seek(to: at)

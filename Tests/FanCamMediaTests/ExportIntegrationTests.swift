@@ -164,6 +164,46 @@ struct ExportIntegrationTests {
         }
     }
 
+    /// 내보내기가 멈추면 감시가 끊고 오류로 끝낸다. 오디오 펌프를 일부러 멈춰, 라이터가 오디오를 기다리느라
+    /// 영상 쓰기도 멈추는 실제 멈춤을 만든다. 감시가 없으면 이 내보내기는 20초 안에 끝나지 않는다.
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: realVideo.path)))
+    func stalledExportIsStoppedByWatchdog() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fancam-export-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = CropPath(sourceSize: PixelSize(width: 3840, height: 2160), keyframes: [
+            CropKeyframe(timestamp: VideoTimestamp(seconds: 0), region: PixelRect(x: 0, y: 0, width: 1214, height: 2160)),
+            CropKeyframe(timestamp: VideoTimestamp(seconds: 200), region: PixelRect(x: 2000, y: 0, width: 1214, height: 2160)),
+        ])
+        ExportTestHooks.stallLimit.withLock { $0 = 4 }
+        ExportTestHooks.stallAudioAfter.withLock { $0 = 20 }
+        defer {
+            ExportTestHooks.stallLimit.withLock { $0 = 45 }
+            ExportTestHooks.stallAudioAfter.withLock { $0 = nil }
+        }
+        let started = ContinuousClock.now
+        var message = ""
+        do {
+            for try await _ in AssetWriterExporter().export(
+                source: Self.realVideo, cropPath: path, to: folder.appendingPathComponent("out.mp4"),
+                configuration: ExportConfiguration(outputSize: PixelSize(width: 720, height: 1280))) {}
+            Issue.record("멈춘 내보내기가 오류 없이 끝났다")
+        } catch {
+            message = error.localizedDescription
+        }
+        let seconds = (ContinuousClock.now - started).components.seconds
+        print("감시: \(seconds)초 뒤 끝남, 오류: \(message)")
+        #expect(message.contains("나아가지 않아"), "오류: \(message)")
+        #expect(seconds < 15, "감시가 끊기 전에 \(seconds)초 걸렸다")
+        var names: [String] = []
+        for _ in 0..<60 {
+            names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            if names.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(names.isEmpty, "남은 파일: \(names)")
+    }
+
     @Test func refusesToOverwriteSourceOrExistingFile() async throws {
         let (folder, clip) = try makeClip()
         defer { try? FileManager.default.removeItem(at: folder) }
