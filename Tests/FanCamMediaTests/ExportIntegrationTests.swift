@@ -194,7 +194,8 @@ struct ExportIntegrationTests {
         let seconds = (ContinuousClock.now - started).components.seconds
         print("감시: \(seconds)초 뒤 끝남, 오류: \(message)")
         #expect(message.contains("나아가지 않아"), "오류: \(message)")
-        #expect(seconds < 15, "감시가 끊기 전에 \(seconds)초 걸렸다")
+        #expect(message.contains("3번"), "오류: \(message)")
+        #expect(seconds < 30, "세 번 해 보고 그만두기까지 \(seconds)초 걸렸다")
         var names: [String] = []
         for _ in 0..<60 {
             names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
@@ -202,6 +203,34 @@ struct ExportIntegrationTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(names.isEmpty, "남은 파일: \(names)")
+    }
+
+    /// 한 번 멈춘 내보내기는 다시 해서 끝낸다.
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: realVideo.path)))
+    func stalledExportIsRetried() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fancam-export-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = CropPath(sourceSize: PixelSize(width: 3840, height: 2160), keyframes: [
+            CropKeyframe(timestamp: VideoTimestamp(seconds: 0), region: PixelRect(x: 0, y: 0, width: 1214, height: 2160)),
+            CropKeyframe(timestamp: VideoTimestamp(seconds: 200), region: PixelRect(x: 2000, y: 0, width: 1214, height: 2160)),
+        ])
+        ExportTestHooks.stallLimit.withLock { $0 = 4 }
+        ExportTestHooks.stallAudioAfter.withLock { $0 = 20 }
+        ExportTestHooks.stallTimes.withLock { $0 = 1 }
+        defer {
+            ExportTestHooks.stallLimit.withLock { $0 = 45 }
+            ExportTestHooks.stallAudioAfter.withLock { $0 = nil }
+            ExportTestHooks.stallTimes.withLock { $0 = .max }
+        }
+        var configuration = ExportConfiguration(outputSize: PixelSize(width: 720, height: 1280))
+        configuration.ranges = [TimeSpan(start: VideoTimestamp(seconds: 10), end: VideoTimestamp(seconds: 14))]
+        let destination = folder.appendingPathComponent("out.mp4")
+        for try await _ in AssetWriterExporter().export(source: Self.realVideo, cropPath: path, to: destination, configuration: configuration) {}
+        #expect(ExportTestHooks.stallTimes.withLock { $0 } == 0, "멈춤이 일어나지 않았다")
+        let duration = try await AVURLAsset(url: destination).load(.duration).seconds
+        #expect(abs(duration - 4) < 0.2, "길이 \(duration)초")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["out.mp4"])
     }
 
     @Test func refusesToOverwriteSourceOrExistingFile() async throws {

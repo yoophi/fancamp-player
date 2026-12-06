@@ -49,7 +49,24 @@ public struct AssetWriterExporter: VideoExporter {
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(destination.deletingPathExtension().lastPathComponent).partial-\(UUID().uuidString).\(fileExtension)")
         do {
-            try await write(source: source, cropPath: cropPath, to: temporary, configuration: configuration, progress: progress)
+            // 멈추면 처음부터 다시 한다. 라이터의 영상 인코더가 프레임을 받지 않아 두 펌프가 모두 쓰기 차례를 기다리는 일이
+            // 드물게 있고(앱에서 열두 번에 한 번 봤다), 리더와 라이터를 새로 만들면 풀린다.
+            var attempt = 1
+            while true {
+                do {
+                    try await write(source: source, cropPath: cropPath, to: temporary, configuration: configuration, progress: progress)
+                    break
+                } catch let stall as ExportStall {
+                    removeLeftovers(of: temporary)
+                    try Task.checkCancellation()
+                    guard attempt < Self.maximumAttempts else {
+                        throw FanCamMediaError.writerFailed(
+                            "내보내기가 \(Int(stall.limit))초 동안 나아가지 않아 그만뒀습니다. \(attempt)번 해 봤습니다(\(stall.trace)). 다시 내보내 보세요")
+                    }
+                    attempt += 1
+                    progress(0)
+                }
+            }
             try Task.checkCancellation()
             if fileManager.fileExists(atPath: destination.path) {
                 _ = try fileManager.replaceItemAt(destination, withItemAt: temporary)
@@ -66,6 +83,9 @@ public struct AssetWriterExporter: VideoExporter {
     /// 임시 파일과, 라이터가 그 옆에 만든 작업 파일(임시 파일 이름으로 시작한다)을 지운다.
     /// 읽기와 쓰기가 이만큼(초) 멈춰 있으면 내보내기를 그만둔다.
     private static var stallLimit: Double { ExportTestHooks.stallLimit.withLock { $0 } }
+
+    /// 멈췄을 때 다시 해 보는 것까지 합친 횟수.
+    private static let maximumAttempts = 3
 
     private static func removeLeftovers(of temporary: URL) {
         let fileManager = FileManager.default
@@ -242,8 +262,7 @@ public struct AssetWriterExporter: VideoExporter {
                 case .stalled:
                     pumpTasks.forEach { $0.cancel() }
                     // 취소하거나 실패한 뒤에 멈춘 것이면 처음 이유를 그대로 알린다.
-                    return failure ?? FanCamMediaError.writerFailed(
-                        "내보내기가 \(Int(Self.stallLimit))초 동안 나아가지 않아 그만뒀습니다(\(ExportTrace.summary)). 다시 내보내 보세요")
+                    return failure ?? ExportStall(limit: Self.stallLimit, trace: ExportTrace.summary)
                 }
                 if remaining == 0 { break }
             }
@@ -277,12 +296,22 @@ public struct AssetWriterExporter: VideoExporter {
     }
 }
 
+/// 읽기와 쓰기가 한동안 나아가지 않았다.
+struct ExportStall: Error {
+    let limit: Double
+    let trace: String
+}
+
 /// 테스트가 멈춤을 일부러 만들 때 쓰는 값. 앱과 CLI는 건드리지 않는다.
 enum ExportTestHooks {
     /// 읽기와 쓰기가 이만큼(초) 멈춰 있으면 내보내기를 그만둔다.
-    static let stallLimit = Mutex<Double>(45)
+    /// 환경 변수 `FANCAM_EXPORT_STALL_LIMIT`(초)로 바꿀 수 있다.
+    static let stallLimit = Mutex<Double>(Double(ProcessInfo.processInfo.environment["FANCAM_EXPORT_STALL_LIMIT"] ?? "") ?? 45)
     /// 오디오 펌프가 샘플을 이만큼 옮긴 뒤 더 읽지 않고 기다린다. 영상 쪽은 라이터가 오디오를 기다리느라 실제로 멈춘다.
-    static let stallAudioAfter = Mutex<Int?>(nil)
+    /// 설치한 앱에서 감시를 확인할 때는 환경 변수 `FANCAM_EXPORT_TEST_STALL_AUDIO_AFTER`로 준다.
+    static let stallAudioAfter = Mutex<Int?>(Int(ProcessInfo.processInfo.environment["FANCAM_EXPORT_TEST_STALL_AUDIO_AFTER"] ?? ""))
+    /// 그렇게 멈추는 횟수. 이만큼 멈춘 뒤에는 정상으로 돈다. 환경 변수 `FANCAM_EXPORT_TEST_STALL_TIMES`.
+    static let stallTimes = Mutex<Int>(Int(ProcessInfo.processInfo.environment["FANCAM_EXPORT_TEST_STALL_TIMES"] ?? "") ?? .max)
 }
 
 /// 내보내기가 지금 어느 단계에 있는지. 멈춘 것처럼 보일 때 어디서 기다리는지 알아내는 데 쓴다.
@@ -392,7 +421,12 @@ private actor AudioPump {
         ExportTrace.set("audio", "reading")
         while let sample = try await provider.next() {
             try Task.checkCancellation()
-            if let limit = ExportTestHooks.stallAudioAfter.withLock({ $0 }), count >= limit {
+            if let limit = ExportTestHooks.stallAudioAfter.withLock({ $0 }), count == limit,
+               ExportTestHooks.stallTimes.withLock({ times in
+                   guard times > 0 else { return false }
+                   if times != .max { times -= 1 }
+                   return true
+               }) {
                 // 취소에도 깨어나지 않는 기다림을 흉내 낸다. 감시가 라이터를 끊어야만 내보내기가 끝난다.
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     DispatchQueue.global().asyncAfter(deadline: .now() + 20) { continuation.resume() }

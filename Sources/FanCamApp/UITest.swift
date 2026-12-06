@@ -91,7 +91,9 @@ struct VideoSurface: View {
             await model.open(URL(fileURLWithPath: documentPath))
             await pause(1.5)
             let rounds = Int(ProcessInfo.processInfo.environment["FANCAM_UI_TEST_ROUNDS"] ?? "") ?? 20
-            model.exportsTrackedOnly = true
+            // FANCAM_UI_TEST_FULL이 있으면 영상 전체를 내보내고, 내보내는 동안 재생 위치를 계속 옮긴다.
+            let full = ProcessInfo.processInfo.environment["FANCAM_UI_TEST_FULL"] != nil
+            model.exportsTrackedOnly = !full
             model.exportResolution = .p720
             model.exportMaximumFrameRate = 15
             var failures = 0
@@ -107,7 +109,14 @@ struct VideoSurface: View {
                 let started = Date()
                 model.export(to: folder.appendingPathComponent("loop.mp4"))
                 await pause(0.3)
-                while model.exportProgress != nil { await pause(0.2) }
+                var step = 0
+                while model.exportProgress != nil {
+                    await pause(0.2)
+                    step += 1
+                    if full, step % 5 == 0 { model.seek(to: Double((step * 37) % max(1, Int(model.duration)))) }
+                }
+                let leftovers = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.contains("partial") }
+                if !leftovers.isEmpty { note("[되풀이 \(round)] 남은 임시 파일: \(leftovers)") }
                 let ok = model.status.hasPrefix("내보냈습니다")
                 if !ok { failures += 1 }
                 note(String(format: "[되풀이 %d] 재생 중 %@, 앱이 앞 %@: %.1f초, %@", round, playing ? "예" : "아니오", NSApplication.shared.isActive ? "예" : "아니오", Date().timeIntervalSince(started), ok ? "내보냄" : model.status))

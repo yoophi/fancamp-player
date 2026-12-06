@@ -186,6 +186,9 @@ final class AppModel {
         importProgress = 0
         status = "\(source.lastPathComponent)을 변환하는 중입니다."
         importTask = Task {
+            // 창이 가려지거나 앱이 뒤에 있어도 일을 늦추지 않게 한다(App Nap). 끝나면 푼다.
+            let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "영상 가져오기")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
             do {
                 if let summary = await importer.summary(for: source) { status = "\(source.lastPathComponent)을 가져오는 중: \(summary)." }
                 let converted = try await importer.importVideo(source, into: folder) { [weak self] value in
@@ -620,6 +623,9 @@ final class AppModel {
         status = String(format: "%.1f초부터 %.1f초까지 추적하는 중입니다. 잘못 따라가면 '여기서 멈춤'을 누르세요.", forwardSpan.start.seconds, forwardSpan.end.seconds)
 
         analysisTask = Task { [weak self] in
+            // 창이 가려지거나 앱이 뒤에 있어도 일을 늦추지 않게 한다(App Nap). 끝나면 푼다.
+            let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "인물 추적")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
             do {
                 // 추적 함수는 메인 액터에 묶이지 않아 메인 액터 밖에서 돈다. 진행 상황만 메인 액터로 보낸다.
                 let report: TrackingProgress = { value, time, box in
@@ -1218,6 +1224,9 @@ final class AppModel {
         status = "내보내는 중입니다."
         let exporter = ports.exporter
         exportTask = Task { [weak self] in
+            // 창이 가려지거나 앱이 뒤에 있어도 일을 늦추지 않게 한다(App Nap). 끝나면 푼다.
+            let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "영상 내보내기")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
             do {
                 for try await event in exporter.export(source: videoURL, cropPath: cropPath, to: destination, configuration: configuration) {
                     if case .progress(let value) = event { self?.exportProgress = value }
